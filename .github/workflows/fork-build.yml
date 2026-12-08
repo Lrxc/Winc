@@ -1,0 +1,374 @@
+name: Fork build
+
+# Manual packaging for forks.
+#
+# The release workflows run only in DEEIX-AI/Winc and need signing secrets. This workflow
+# builds packages from any branch without secrets: macOS is ad-hoc signed, Linux and Windows
+# packages are unsigned, and in-app updates and the remote servers are not included.
+#
+# Trigger it with ./fork_build.sh, or from the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Package to build
+        type: choice
+        options:
+          - all
+          - macos-arm64
+          - macos-x64
+          - linux-x64
+          - linux-arm64
+          - windows-x64
+          - windows-arm64
+        default: macos-arm64
+      version:
+        description: Version to bake in; empty uses VERSION from the selected branch
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}-${{ inputs.platform }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      msi: ${{ steps.version.outputs.msi }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION//[[:space:]]/}" ]]; then
+            version="${INPUT_VERSION//[[:space:]]/}"
+          else
+            version="$(tr -d '[:space:]' < VERSION)"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid version: $version"
+            exit 1
+          fi
+          # The MSI version follows release/common/config.mjs: the numeric core plus the last
+          # numeric prerelease part (0 when there is none).
+          without_build="${version%%+*}"
+          core="${without_build%%-*}"
+          revision=0
+          if [[ "$without_build" == *-* ]]; then
+            prerelease="${without_build#*-}"
+            old_ifs="$IFS"
+            IFS='.'
+            for part in $prerelease; do
+              if [[ "$part" =~ ^[0-9]+$ ]]; then revision="$part"; fi
+            done
+            IFS="$old_ifs"
+          fi
+          IFS='.' read -r major minor patch <<< "$core"
+          if (( 10#$major > 255 || 10#$minor > 255 || 10#$patch > 65535 || 10#$revision > 65535 )); then
+            echo "::error::$version exceeds the MSI limits (255.255.65535)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "msi=$core.$((10#$revision))" >> "$GITHUB_OUTPUT"
+
+  macos-arm64:
+    name: macOS arm64
+    if: inputs.platform == 'all' || inputs.platform == 'macos-arm64'
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin
+      - name: Write version
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: printf '%s\n' "$BUILD_VERSION" > VERSION
+      - name: Build app and dmg
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: aarch64-apple-darwin
+          ARCH: arm64
+        run: |
+          cargo xtask app --target "$TARGET"
+          cargo xtask dmg --app "target/$TARGET/release/bundle/winc.app" --output "target/winc-$BUILD_VERSION-$ARCH.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-macos-arm64
+          path: target/winc-*.dmg
+          if-no-files-found: error
+
+  macos-x64:
+    name: macOS x64
+    if: inputs.platform == 'all' || inputs.platform == 'macos-x64'
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-apple-darwin
+      - name: Write version
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: printf '%s\n' "$BUILD_VERSION" > VERSION
+      - name: Build app and dmg
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: x86_64-apple-darwin
+          ARCH: x86_64
+        run: |
+          cargo xtask app --target "$TARGET"
+          cargo xtask dmg --app "target/$TARGET/release/bundle/winc.app" --output "target/winc-$BUILD_VERSION-$ARCH.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-macos-x64
+          path: target/winc-*.dmg
+          if-no-files-found: error
+
+  linux-x64:
+    name: Linux x64
+    if: inputs.platform == 'all' || inputs.platform == 'linux-x64'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-linux-gnu
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev desktop-file-utils \
+            squashfs-tools patchelf
+      - name: Write version
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: printf '%s\n' "$BUILD_VERSION" > VERSION
+      - name: Compile
+        run: |
+          bash release/linux/baseline.sh cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          bash release/linux/baseline.sh cargo xtask icons "target/$TARGET/release/bundle/icons"
+          bash release/linux/verify-baseline.sh "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty"
+      - name: Download packaging tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node release/linux/download-tools.mjs
+      - name: Build AppImage and deb
+        run: bash release/linux/package.sh "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-linux-x64
+          path: |
+            target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+            target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  linux-arm64:
+    name: Linux arm64
+    if: inputs.platform == 'all' || inputs.platform == 'linux-arm64'
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      TARGET: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-unknown-linux-gnu
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev desktop-file-utils \
+            squashfs-tools patchelf
+      - name: Write version
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: printf '%s\n' "$BUILD_VERSION" > VERSION
+      - name: Compile
+        run: |
+          bash release/linux/baseline.sh cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          bash release/linux/baseline.sh cargo xtask icons "target/$TARGET/release/bundle/icons"
+          bash release/linux/verify-baseline.sh "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty"
+      - name: Download packaging tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node release/linux/download-tools.mjs
+      - name: Build AppImage and deb
+        run: bash release/linux/package.sh "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-linux-arm64
+          path: |
+            target/aarch64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+            target/aarch64-unknown-linux-gnu/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  windows-x64:
+    name: Windows x64
+    if: inputs.platform == 'all' || inputs.platform == 'windows-x64'
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      WATCH_TARGET: x86_64-unknown-linux-musl
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - name: Write version
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: printf '%s\n' "$BUILD_VERSION" > VERSION
+      - name: Compile
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo xtask icons "target/$TARGET/release/bundle/icons"
+      - name: Compile WSL file watcher
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup target add "$WATCH_TARGET"
+          cargo build --release --locked --target "$WATCH_TARGET" -p winc-watch
+      - name: Fetch console host
+        shell: pwsh
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+      - name: Install native packaging tools
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+      - name: Write build config
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const file = path.join(process.env.RUNNER_TEMP, "build-config.json");
+            const config = { version: process.env.BUILD_VERSION, msiVersion: process.env.MSI_VERSION };
+            fs.writeFileSync(file, JSON.stringify(config) + "\n");
+          '
+      - name: Build installers
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target "$TARGET"
+      - name: Build portable zip
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase portable -Target "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
+          if-no-files-found: error
+
+  windows-arm64:
+    name: Windows arm64
+    if: inputs.platform == 'all' || inputs.platform == 'windows-arm64'
+    needs: prepare
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      TARGET: aarch64-pc-windows-msvc
+      WATCH_TARGET: aarch64-unknown-linux-musl
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-pc-windows-msvc
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - name: Write version
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: printf '%s\n' "$BUILD_VERSION" > VERSION
+      - name: Compile
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo xtask icons "target/$TARGET/release/bundle/icons"
+      - name: Compile WSL file watcher
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup target add "$WATCH_TARGET"
+          cargo build --release --locked --target "$WATCH_TARGET" -p winc-watch
+      - name: Fetch console host
+        shell: pwsh
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+      - name: Install native packaging tools
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+      - name: Write build config
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const file = path.join(process.env.RUNNER_TEMP, "build-config.json");
+            const config = { version: process.env.BUILD_VERSION, msiVersion: process.env.MSI_VERSION };
+            fs.writeFileSync(file, JSON.stringify(config) + "\n");
+          '
+      - name: Build installers
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target "$TARGET"
+      - name: Build portable zip
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase portable -Target "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-windows-arm64
+          path: |
+            target/aarch64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi
+            target/aarch64-pc-windows-msvc/release/bundle/portable/*.zip
+          if-no-files-found: error
